@@ -3,6 +3,7 @@
 # state), each with its model card. CPU job:
 #   pi_atlas/slurm/submit.sh hf-upload -c 4 --mem=16G -t 12:00:00 -- bash pi_atlas/hf/upload_pi_atlas_models.sh
 set -euo pipefail
+unset HF_HUB_OFFLINE  # common.sh (via submit.sh) sets it; uploads need the network
 HF=/scratch/as20424/environments/hf-cli/bin/hf
 C=/scratch/as20424/projects/pi_atlas/checkpoints
 HERE="$(cd "$(dirname "$0")" && pwd)"
