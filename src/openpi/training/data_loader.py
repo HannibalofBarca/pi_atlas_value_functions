@@ -229,7 +229,7 @@ class CachedFrames:
 
 
 class SampleIndexDataset(Dataset):
-    """The rows listed in a sample index (.npz from ickl/tools/atlas_index.py), each with its own prompt."""
+    """The rows listed in a sample index (.npz from pi_atlas/tools/atlas_index.py), each with its own prompt."""
 
     def __init__(self, dataset: Dataset, path: str, value_key: str | None = None, wrong_label_p: float = 0.0):
         z = np.load(path, allow_pickle=False)
@@ -297,7 +297,7 @@ class SampleIndexDataset(Dataset):
 
 
 class VKIIndexDataset(Dataset):
-    """The rows of a VKI index (ickl/tools/vki_index.py), each with its task, current subtask, RECAP value target and
+    """The rows of a VKI index (pi_atlas/tools/vki_index.py), each with its task, current subtask, RECAP value target and
     whether its FAST action chunk is fully valid. With probability wrong_label_p the subtask is swapped for another
     subtask of the same trajectory (traj_prompt_ids[traj_id]) and the value target set to -1; such a sample is marked
     `negative` (its subtask and action token losses are masked in the tokenizer). The draw is seeded by the worker's

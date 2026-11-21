@@ -18,14 +18,13 @@ import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.pi_value as pi_value
-import openpi.models.pi_vki as pi_vki
-import openpi.models.pi_vki_vla as pi_vki_vla
+import openpi.models.pi_atlas_KI as pi_atlas_KI
+import openpi.models.pi_atlas_KI_vla as pi_atlas_KI_vla
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.atlas_baseline_policy as atlas_baseline_policy
 import openpi.policies.atlas_policy as atlas_policy
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
-import openpi.policies.icl_policy as icl_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
@@ -102,7 +101,7 @@ class DataConfig:
 
     # LeRobot episode indices to train on. If None, all episodes are used.
     episodes: Sequence[int] | None = None
-    # Optional .npz sample index (ickl/tools/atlas_index.py): the dataset becomes the listed chunk-start rows
+    # Optional .npz sample index (pi_atlas/tools/atlas_index.py): the dataset becomes the listed chunk-start rows
     # ("index", global LeRobot row), each with its own prompt (prompts[prompt_id]), sampled with replacement in
     # proportion to "weight". Replaces prompt_from_task.
     sample_index: str | None = None
@@ -111,17 +110,17 @@ class DataConfig:
     # With value_key: probability that a sample's subtask is swapped for another subtask of the same trajectory (index
     # "traj_prompt_ids") with the value target set to -1 (failure). Needs a subtask-prompt index (atlas_value_index.py).
     wrong_label_p: float = 0.0
-    # Directory from ickl/tools/frame_cache.py (<video_key>/episode_XXXXXX.npy, 224x224 uint8): video frames are read
+    # Directory from pi_atlas/tools/frame_cache.py (<video_key>/episode_XXXXXX.npy, 224x224 uint8): video frames are read
     # from it instead of decoded.
     frame_cache: str | None = None
     # LeRobot video decoding backend ("torchcodec" or "pyav"). If None, LeRobot's default is used.
     video_backend: str | None = None
     # LeRobot video timestamp tolerance (s); None keeps LeRobot's 1e-4. pi-atlas-pi0.5-baseline-dataset needs ~0.0135
-    # (video pts drift linearly vs frame_index / fps, up to 6.7 ms; see ickl/tools/check_atlas_baseline.py).
+    # (video pts drift linearly vs frame_index / fps, up to 6.7 ms; see pi_atlas/tools/check_atlas_baseline.py).
     tolerance_s: float | None = None
-    # With sample_index: the index is a VKI index (ickl/tools/vki_index.py) -> data_loader.VKIIndexDataset.
+    # With sample_index: the index is a VKI index (pi_atlas/tools/vki_index.py) -> data_loader.VKIIndexDataset.
     vki: bool = False
-    # VKI value runs (ickl/tools/vki_st_index.py columns): the future-value target column (item "value_h"), the column
+    # VKI value runs (pi_atlas/tools/vki_st_index.py columns): the future-value target column (item "value_h"), the column
     # with the row of frame t + H for the Bellman-agreement pair (data_loader.PairedNextDataset; -1 = none), and the
     # column used as the item's fast_ok (default "fast_ok").
     value_h_key: str | None = None
@@ -504,96 +503,18 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotIclDataConfig(DataConfigFactory):
-    """ICL bimanual robot, end-effector space (Hannibal52Barca/icl-dataset-end-effector-space): one task's episodes,
-    filtered by the `success` field.
-
-    Episodes are read from $HF_LEROBOT_HOME/<repo_id>/meta/episodes.jsonl. State and actions are 20-dim EE (6D rotation
-    + xyz per arm, grippers); actions are deltas vs the previous command (see icl_policy.py).
-    """
-
-    # Only episodes whose task equals this string.
-    task: str = "sort the items into their containers"
-    # Keep only episodes with these `success` values (adityx23: "success"/"fail"/"invalid"; EE dataset: bool).
-    success_values: Sequence[str | bool] = (True, "success")
-
-    def episode_indices(self) -> list[int]:
-        import json
-
-        from lerobot.common.constants import HF_LEROBOT_HOME
-
-        path = pathlib.Path(HF_LEROBOT_HOME) / self.repo_id / "meta" / "episodes.jsonl"
-        with open(path) as f:
-            eps = [json.loads(line) for line in f]
-        return [
-            e["episode_index"] for e in eps if e["tasks"] == [self.task] and e.get("success") in self.success_values
-        ]
-
-    # "ours": 20-dim state/actions, deltas vs previous command (icl_policy top). "canonical": teammates' format
-    # (18-dim state, 20-dim actions; icl_policy bottom), to use lair-nyu/victr-norm-stats.
-    action_format: Literal["ours", "canonical"] = "ours"
-
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        from lerobot.common.constants import HF_LEROBOT_HOME
-
-        episodes = self.episode_indices()
-        keys = {
-            "observation/zed": "observation.images.zed",
-            "observation/fish0": "observation.images.fish0",
-            "observation/fish1": "observation.images.fish1",
-            "observation/left_ee": "observation.left_ee",
-            "observation/right_ee": "observation.right_ee",
-            **{k: k for k in icl_policy.ACTION_KEYS},
-            "prompt": "prompt",
-        }
-        if self.action_format == "canonical":
-            offsets = icl_policy.episode_xyz_offsets(str(pathlib.Path(HF_LEROBOT_HOME) / self.repo_id / "data"), episodes)
-            repack = [
-                _transforms.RepackTransform({**keys, "episode_index": "episode_index"}),
-                icl_policy.IclCanonicalActions(xyz_offsets=offsets),
-            ]
-            data_transforms = _transforms.Group(
-                inputs=[icl_policy.IclCanonicalInputs(model_type=model_config.model_type)],
-                outputs=[icl_policy.IclCanonicalOutputs()],
-            )
-            sequence_start = 0
-        else:
-            repack = [_transforms.RepackTransform(keys), icl_policy.IclDeltaActions()]
-            data_transforms = _transforms.Group(
-                inputs=[icl_policy.IclInputs(model_type=model_config.model_type)],
-                outputs=[icl_policy.IclOutputs()],
-            )
-            sequence_start = -1
-        repack_transform = _transforms.Group(inputs=repack)
-        model_transforms = ModelTransformFactory()(model_config)
-        return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=repack_transform,
-            data_transforms=data_transforms,
-            model_transforms=model_transforms,
-            action_sequence_keys=icl_policy.ACTION_KEYS,
-            action_sequence_start=sequence_start,
-            prompt_from_task=True,
-            episodes=episodes,
-            # torchcodec needs system FFmpeg shared libs, which Torch nodes lack; PyAV bundles its own.
-            video_backend="pyav",
-        )
-
-
-@dataclasses.dataclass(frozen=True)
 class LeRobotAtlasDataConfig(DataConfigFactory):
     """YOR robot, adityx23/Pi-Atlas_Sanity_Check_Dataset, in the teammates' pi05_sanity_subtasks format (atlas_policy.py):
     21-dim absolute joint state and actions, camera-valid image masks, their norm stats. Which chunk starts are trained
     on (valid 50-frame windows, holdout/exclusions) and with which subtask prompt comes from the sample index."""
 
-    # .npz from ickl/tools/atlas_index.py (policy) or ickl/tools/atlas_value_index.py (value function).
+    # .npz from pi_atlas/tools/atlas_index.py (policy) or pi_atlas/tools/atlas_value_index.py (value function).
     sample_index: str = ""
     # Value function: the target array in the index ("value_terminal" / "value_dense"); None trains the policy.
     value_key: str | None = None
     # Value function: rate of wrong-subtask negatives (target -1), see DataConfig.wrong_label_p.
     wrong_label_p: float = 0.0
-    # ickl/tools/frame_cache.py output; None decodes video.
+    # pi_atlas/tools/frame_cache.py output; None decodes video.
     frame_cache: str | None = None
     # Value function v3: the index has spatial targets (atlas_value_index.py --annotations); deliver "target".
     target: bool = False
@@ -625,9 +546,9 @@ class LeRobotAtlasDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotAtlasBaselineVKIDataConfig(DataConfigFactory):
-    """VKI (models/pi_vki.py) on adityx23/Pi-Atlas-Full (atlas_baseline_policy.py; same layout as the earlier
+    """VKI (models/pi_atlas_KI.py) on adityx23/Pi-Atlas-Full (atlas_baseline_policy.py; same layout as the earlier
     pi-atlas-pi0.5-baseline-dataset): 21-dim legacy state / actions (auxiliary.*_21), samples from a VKI index
-    (ickl/tools/vki_index.py), FAST chunks of auxiliary.action_21. Episodes 0..n_episodes-1 are loaded."""
+    (pi_atlas/tools/vki_index.py), FAST chunks of auxiliary.action_21. Episodes 0..n_episodes-1 are loaded."""
 
     sample_index: str = ""
     wrong_label_p: float = 0.05
@@ -648,12 +569,12 @@ class LeRobotAtlasBaselineVKIDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        # The model decides the sample format: backbone-only VKI (pi_vki), the VKI VLA (pi_vki_vla, flow-matching
+        # The model decides the sample format: backbone-only VKI (pi_atlas_KI), the VKI VLA (pi_atlas_KI_vla, flow-matching
         # target + value), or the RECAP-style separate value function (pi_value, v2 prompt).
-        if isinstance(model_config, pi_vki.PiVKIConfig):
+        if isinstance(model_config, pi_atlas_KI.PiVKIConfig):
             tok = [atlas_baseline_policy.TokenizeVKI(model_config.max_token_len, model_config.prefix_len)]
             post = []
-        elif isinstance(model_config, pi_vki_vla.PiVKIVLAConfig):
+        elif isinstance(model_config, pi_atlas_KI_vla.PiVKIVLAConfig):
             tok = [atlas_baseline_policy.TokenizeVKIKeepActions(model_config.max_token_len, model_config.prefix_len)]
             post = [atlas_baseline_policy.ValueIntoLastActionColumn()]
         elif isinstance(model_config, pi_value.PiValueConfig):
@@ -1059,39 +980,9 @@ _CONFIGS = [
         batch_size=64,
     ),
     #
-    # ICL sort task (icl_knowledge_insulation, step 1): pi05_base full fine-tune, recipe of pi05_aloha_pen_uncap.
-    #
-    TrainConfig(
-        name="pi05_icl_sort",
-        model=pi0_config.Pi0Config(pi05=True),
-        data=LeRobotIclDataConfig(repo_id="Hannibal52Barca/icl-dataset-end-effector-space"),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        num_train_steps=20_000,
-        batch_size=64,
-        seed=0,
-        # Video decode (3 cams, PyAV) costs ~0.33 s/sample/worker on Torch, so many loader workers are needed.
-        num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "24")),
-        assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-        checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
-    ),
-    TrainConfig(
-        # Same as pi05_icl_sort but in the teammates' canonical format, normalized with lair-nyu/victr-norm-stats
-        # (computed on their 20-task set; copied to assets/pi05_icl_sort_canonical/<repo_id>/norm_stats.json).
-        name="pi05_icl_sort_canonical",
-        model=pi0_config.Pi0Config(pi05=True),
-        data=LeRobotIclDataConfig(repo_id="Hannibal52Barca/icl-dataset-end-effector-space", action_format="canonical"),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
-        num_train_steps=20_000,
-        batch_size=64,
-        seed=0,
-        num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "24")),
-        assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-        checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
-    ),
-    #
-    # Pi-Atlas (icl_knowledge_insulation, step C6): teammates' pi05_sanity_subtasks recipe (model card of
+    # Pi-Atlas (pi_atlas, step C6): teammates' pi05_sanity_subtasks recipe (model card of
     # lair-nyu/pi05_sanity_subtasks-step14999: pi05_base, 15k steps, batch 128), their norm stats copied to
-    # assets/pi05_atlas/adityx23/Pi-Atlas_Sanity_Check_Dataset/norm_stats.json. ICKL_ATLAS_INDEX picks the sample index.
+    # assets/pi05_atlas/adityx23/Pi-Atlas_Sanity_Check_Dataset/norm_stats.json. PI_ATLAS_ATLAS_INDEX picks the sample index.
     #
     TrainConfig(
         name="pi05_atlas",
@@ -1099,11 +990,11 @@ _CONFIGS = [
         data=LeRobotAtlasDataConfig(
             repo_id="adityx23/Pi-Atlas_Sanity_Check_Dataset",
             sample_index=os.environ.get(
-                "ICKL_ATLAS_INDEX", "/scratch/as20424/projects/icl_knowledge_insulation/atlas/index_train.npz"
+                "PI_ATLAS_ATLAS_INDEX", "/scratch/as20424/projects/pi_atlas/atlas/index_train.npz"
             ),
             frame_cache=os.environ.get(
-                "ICKL_ATLAS_FRAME_CACHE",
-                "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
+                "PI_ATLAS_ATLAS_FRAME_CACHE",
+                "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
             )
             or None,
         ),
@@ -1111,13 +1002,13 @@ _CONFIGS = [
         num_train_steps=15_000,
         batch_size=128,
         seed=0,
-        num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "24")),
-        assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-        checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+        num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "24")),
+        assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+        checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
     ),
     #
     # Pi-Atlas value functions (RECAP-style, separate VLM; models/pi_value.py): pi05_base PaliGemma + value token +
-    # 201-bin head, cross-entropy on the normalized MC return. Targets from ickl/tools/atlas_value_index.py; frames
+    # 201-bin head, cross-entropy on the normalized MC return. Targets from pi_atlas/tools/atlas_value_index.py; frames
     # from the frame cache. State normalized with the teammates' stats (assets/pi05_atlas).
     #
     *[
@@ -1126,15 +1017,15 @@ _CONFIGS = [
             model=pi_value.PiValueConfig(),
             data=LeRobotAtlasDataConfig(
                 repo_id="adityx23/Pi-Atlas_Sanity_Check_Dataset",
-                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets/pi05_atlas"),
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_atlas"),
                 sample_index=os.environ.get(
-                    "ICKL_ATLAS_VALUE_INDEX",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/atlas/value_train.npz",
+                    "PI_ATLAS_ATLAS_VALUE_INDEX",
+                    "/scratch/as20424/projects/pi_atlas/atlas/value_train.npz",
                 ),
                 value_key=f"value_{target}",
                 frame_cache=os.environ.get(
-                    "ICKL_ATLAS_FRAME_CACHE",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
+                    "PI_ATLAS_ATLAS_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
                 )
                 or None,
             ),
@@ -1144,9 +1035,9 @@ _CONFIGS = [
             num_train_steps=10_000,
             batch_size=64,
             seed=0,
-            num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-            assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-            checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
         )
         for target in ("terminal", "dense")
     ],
@@ -1161,16 +1052,16 @@ _CONFIGS = [
             model=pi_value.PiValueConfig(),
             data=LeRobotAtlasDataConfig(
                 repo_id="adityx23/Pi-Atlas_Sanity_Check_Dataset",
-                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets/pi05_atlas"),
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_atlas"),
                 sample_index=os.environ.get(
-                    "ICKL_ATLAS_VALUE_INDEX",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/atlas/value_v2s_train.npz",
+                    "PI_ATLAS_ATLAS_VALUE_INDEX",
+                    "/scratch/as20424/projects/pi_atlas/atlas/value_v2s_train.npz",
                 ),
                 value_key=f"value_{target}",
                 wrong_label_p=0.05,
                 frame_cache=os.environ.get(
-                    "ICKL_ATLAS_FRAME_CACHE",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
+                    "PI_ATLAS_ATLAS_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
                 )
                 or None,
             ),
@@ -1180,9 +1071,9 @@ _CONFIGS = [
             num_train_steps=10_000,
             batch_size=64,
             seed=0,
-            num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-            assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-            checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
         )
         for target in ("terminal", "dense", "dcost")
     ],
@@ -1200,17 +1091,17 @@ _CONFIGS = [
             ),
             data=LeRobotAtlasDataConfig(
                 repo_id="adityx23/Pi-Atlas_Sanity_Check_Dataset",
-                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets/pi05_atlas"),
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_atlas"),
                 sample_index=os.environ.get(
-                    "ICKL_ATLAS_VALUE_INDEX",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/atlas/value_v3t_train.npz",
+                    "PI_ATLAS_ATLAS_VALUE_INDEX",
+                    "/scratch/as20424/projects/pi_atlas/atlas/value_v3t_train.npz",
                 ),
                 value_key=f"value_{target}",
                 wrong_label_p=0.05,
                 target=True,
                 frame_cache=os.environ.get(
-                    "ICKL_ATLAS_FRAME_CACHE",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
+                    "PI_ATLAS_ATLAS_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas_Sanity_Check_Dataset",
                 )
                 or None,
             ),
@@ -1220,30 +1111,30 @@ _CONFIGS = [
             num_train_steps=10_000,
             batch_size=64,
             seed=0,
-            num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-            assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-            checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
         )
         for target in ("terminal", "dense")
     ],
     #
-    # VKI (value knowledge insulation, models/pi_vki.py) on adityx23/Pi-Atlas-Full: the pi05_base
+    # VKI (value knowledge insulation, models/pi_atlas_KI.py) on adityx23/Pi-Atlas-Full: the pi05_base
     # backbone predicts subtask text -> value (value token + 201-bin head) -> FAST action tokens, cross-entropy only, no
     # action expert. Value = RECAP terminal per subtask episode (failures -1); 5% wrong-subtask negatives (value -1,
-    # subtask + action losses masked). Index ickl/tools/vki_index.py; norm stats ickl/tools/vki_norm_stats.py.
+    # subtask + action losses masked). Index pi_atlas/tools/vki_index.py; norm stats pi_atlas/tools/vki_norm_stats.py.
     # Compared against pi05_atlas_value2/3 (RECAP-style separate VF) on the old Pi-Atlas holdout.
     #
     TrainConfig(
-        name="pi05_vki_atlas",
-        model=pi_vki.PiVKIConfig(),
+        name="pi05_atlas_KI",
+        model=pi_atlas_KI.PiVKIConfig(),
         data=LeRobotAtlasBaselineVKIDataConfig(
             repo_id="adityx23/Pi-Atlas-Full",
             sample_index=os.environ.get(
-                "ICKL_VKI_INDEX", "/scratch/as20424/projects/icl_knowledge_insulation/atlas_full/vki_train.npz"
+                "PI_ATLAS_VKI_INDEX", "/scratch/as20424/projects/pi_atlas/atlas_full/vki_train.npz"
             ),
             frame_cache=os.environ.get(
-                "ICKL_VKI_FRAME_CACHE",
-                "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas-Full",
+                "PI_ATLAS_VKI_FRAME_CACHE",
+                "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas-Full",
             )
             or None,
         ),
@@ -1253,16 +1144,16 @@ _CONFIGS = [
         num_train_steps=10_000,
         batch_size=64,
         seed=0,
-        num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-        assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-        checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+        num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+        assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+        checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
     ),
     #
     # Pi-Atlas-Full comparison runs (all pi05_base, same VKI index / splits / norm stats, batch 64, 10k steps):
-    #   pi05_vki_vla_ki    pi0.5 VLA (backbone + flow-matching expert); the backbone outputs subtask -> value (value
+    #   pi05_atlas_KI_vla_ki    pi0.5 VLA (backbone + flow-matching expert); the backbone outputs subtask -> value (value
     #                      token + 201-bin head) -> FAST tokens; KI stop-gradient: the expert's flow loss does not
-    #                      reach the backbone (models/pi_vki_vla.py).
-    #   pi05_vki_vla_noki  the same without the stop-gradient (joint training).
+    #                      reach the backbone (models/pi_atlas_KI_vla.py).
+    #   pi05_atlas_KI_vla_noki  the same without the stop-gradient (joint training).
     #   pi05_recap_full_terminal  RECAP-style separate value function (pi_value, v2 recipe): prompt
     #                      "<task>. Subtask: <subtask>" + state, RECAP terminal target, 5% wrong-subtask negatives.
     #   pi05_recap_full_dense     the same with the dense target (v2 subtask progress over the cycle lap).
@@ -1274,14 +1165,14 @@ _CONFIGS = [
             model=model,
             data=LeRobotAtlasBaselineVKIDataConfig(
                 repo_id="adityx23/Pi-Atlas-Full",
-                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets/pi05_vki_atlas"),
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_atlas_KI"),
                 sample_index=os.environ.get(
-                    "ICKL_VKI_INDEX", "/scratch/as20424/projects/icl_knowledge_insulation/atlas_full/vki_train.npz"
+                    "PI_ATLAS_VKI_INDEX", "/scratch/as20424/projects/pi_atlas/atlas_full/vki_train.npz"
                 ),
                 value_key=value_key,
                 frame_cache=os.environ.get(
-                    "ICKL_VKI_FRAME_CACHE",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas-Full",
+                    "PI_ATLAS_VKI_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas-Full",
                 )
                 or None,
             ),
@@ -1291,19 +1182,19 @@ _CONFIGS = [
             num_train_steps=10_000,
             batch_size=64,
             seed=0,
-            num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-            assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-            checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
         )
         for name, model, value_key in (
-            ("pi05_vki_vla_ki", pi_vki_vla.PiVKIVLAConfig(ki_stop_gradient=True), "value_terminal"),
-            ("pi05_vki_vla_noki", pi_vki_vla.PiVKIVLAConfig(ki_stop_gradient=False), "value_terminal"),
+            ("pi05_atlas_KI_vla_ki", pi_atlas_KI_vla.PiVKIVLAConfig(ki_stop_gradient=True), "value_terminal"),
+            ("pi05_atlas_KI_vla_noki", pi_atlas_KI_vla.PiVKIVLAConfig(ki_stop_gradient=False), "value_terminal"),
             ("pi05_recap_full_terminal", pi_value.PiValueConfig(), "value_terminal"),
             ("pi05_recap_full_dense", pi_value.PiValueConfig(), "value_dense"),
         )
     ],
     #
-    # Per-subtask terminal target runs (ickl/tools/vki_st_index.py: value_terminal_st = -(T-1-t)/(T-1) over each
+    # Per-subtask terminal target runs (pi_atlas/tools/vki_st_index.py: value_terminal_st = -(T-1-t)/(T-1) over each
     # subtask, -1 -> 0; failures -1), RECAP value function (pi_value), same data / splits / norm stats as above:
     #   pi05_recap_term_st              current value only.
     #   pi05_recap_term_st_h30          + a second head for the value 30 frames ahead (held at the subtask's end value).
@@ -1318,14 +1209,14 @@ _CONFIGS = [
             model=model,
             data=LeRobotAtlasBaselineVKIDataConfig(
                 repo_id="adityx23/Pi-Atlas-Full",
-                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets/pi05_vki_atlas"),
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_atlas_KI"),
                 sample_index=os.environ.get(
-                    "ICKL_VKI_ST_INDEX", "/scratch/as20424/projects/icl_knowledge_insulation/atlas_full/vki_st_train.npz"
+                    "PI_ATLAS_VKI_ST_INDEX", "/scratch/as20424/projects/pi_atlas/atlas_full/vki_st_train.npz"
                 ),
                 value_key="value_terminal_st",
                 frame_cache=os.environ.get(
-                    "ICKL_VKI_FRAME_CACHE",
-                    "/scratch/as20424/projects/icl_knowledge_insulation/frame_cache/adityx23/Pi-Atlas-Full",
+                    "PI_ATLAS_VKI_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/Pi-Atlas-Full",
                 )
                 or None,
                 **data_kw,
@@ -1336,9 +1227,9 @@ _CONFIGS = [
             num_train_steps=10_000,
             batch_size=64,
             seed=0,
-            num_workers=int(os.environ.get("ICKL_NUM_WORKERS", "14")),
-            assets_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/assets",
-            checkpoint_base_dir="/scratch/as20424/projects/icl_knowledge_insulation/checkpoints",
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
         )
         for name, model, data_kw in (
             ("pi05_recap_term_st", pi_value.PiValueConfig(), {}),

@@ -1,4 +1,4 @@
-"""YOR robot, adityx23/pi-atlas-pi0.5-baseline-dataset, for VKI (models/pi_vki.py).
+"""YOR robot, adityx23/pi-atlas-pi0.5-baseline-dataset, for VKI (models/pi_atlas_KI.py).
 
 - images: base_0_rgb = zed_left, left/right wrist = left/right_gripper (all frames present: image masks true).
 - state: auxiliary.state_21, the earlier Pi-Atlas 21-dim layout (joints 7+7, grippers 2, neck 2, base vel 3).
@@ -14,7 +14,7 @@ import einops
 import numpy as np
 
 from openpi import transforms
-from openpi.models import pi_vki
+from openpi.models import pi_atlas_KI
 from openpi.models import tokenizer as _tokenizer
 
 CAMERAS = {"base_0_rgb": "zed_left", "left_wrist_0_rgb": "left_gripper", "right_wrist_0_rgb": "right_gripper"}
@@ -58,7 +58,7 @@ class VKIInputs(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class TokenizeVKI(transforms.DataTransformFn):
-    """After normalization: tokens = prefix (padded to prefix_len) + postfix (see pi_vki.py), and the value target
+    """After normalization: tokens = prefix (padded to prefix_len) + postfix (see pi_atlas_KI.py), and the value target
     moved into the actions slot ([horizon, 21] zeros with [0, 0] = value; PadStatesAndActions pads the width).
     Loss masks: subtask tokens unless `negative`; action tokens ("Action: " FAST "|" EOS) unless `negative` or not
     `fast_ok`. A postfix longer than its budget drops the action tokens (counted in `fast_truncated`)."""
@@ -96,7 +96,7 @@ class TokenizeVKI(transforms.DataTransformFn):
             act = []
         if len(sub) + 1 > budget:
             raise ValueError(f"subtask does not fit: {subtask!r}")
-        post = sub + [pi_vki.VALUE_ID] + act
+        post = sub + [pi_atlas_KI.VALUE_ID] + act
         n_pad_pre, n_pad_post = self.prefix_len - len(prefix), budget - len(post)
         # The prefix is LEFT-padded: position prefix_len - 1 is its last real token, which predicts the first postfix
         # token (a pad there would attend to nothing and see everything, the value slot included).
@@ -119,7 +119,7 @@ class TokenizeVKI(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class TokenizeVKIKeepActions(TokenizeVKI):
-    """TokenizeVKI for the VLA (pi_vki_vla.py): the normalized action chunk stays in `actions` (the flow-matching
+    """TokenizeVKI for the VLA (pi_atlas_KI_vla.py): the normalized action chunk stays in `actions` (the flow-matching
     target) and the value target is kept as `value`, moved into the actions' last (padding) column by
     ValueIntoLastActionColumn after PadStatesAndActions."""
 
@@ -134,7 +134,7 @@ class TokenizeVKIKeepActions(TokenizeVKI):
 @dataclasses.dataclass(frozen=True)
 class ValueIntoLastActionColumn(transforms.DataTransformFn):
     """After PadStatesAndActions: actions[0, -1] = value (the padded width leaves that column unused by the robot's 21
-    dims; pi_vki_vla.py reads the value there and zeroes the column before the flow-matching loss)."""
+    dims; pi_atlas_KI_vla.py reads the value there and zeroes the column before the flow-matching loss)."""
 
     robot_action_dim: int = 21
 

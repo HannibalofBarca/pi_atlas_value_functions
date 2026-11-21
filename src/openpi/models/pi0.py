@@ -75,7 +75,7 @@ class Pi0(_model.BaseModel):
                 configs=[paligemma_config, action_expert_config],
                 embed_dtype=config.dtype,
                 adarms=config.pi05,
-                # Knowledge insulation (pi_vki_vla.py): the action expert reads the backbone through stop_gradient.
+                # Knowledge insulation (pi_atlas_KI_vla.py): the action expert reads the backbone through stop_gradient.
                 ki_stop_gradient=getattr(config, "ki_stop_gradient", False),
             )
         )

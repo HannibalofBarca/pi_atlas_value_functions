@@ -1,3 +1,5 @@
+> **This fork: Pi-Atlas.** Project code, layout and runs are in [`pi_atlas/README.md`](pi_atlas/README.md). The rest of this file is the upstream openpi README.
+
 # openpi
 
 openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
