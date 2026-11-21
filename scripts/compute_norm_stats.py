@@ -5,7 +5,11 @@ will compute the mean and standard deviation of the data in the dataset and save
 to the config assets directory.
 """
 
+import pathlib
+import pickle
+
 import numpy as np
+import torch
 import tqdm
 import tyro
 
@@ -28,6 +32,7 @@ def create_torch_dataloader(
     model_config: _model.BaseModelConfig,
     num_workers: int,
     max_frames: int | None = None,
+    start_batch: int = 0,
 ) -> tuple[_data_loader.Dataset, int]:
     if data_config.repo_id is None:
         raise ValueError("Data config must have a repo_id")
@@ -47,6 +52,10 @@ def create_torch_dataloader(
     else:
         num_batches = len(dataset) // batch_size
         shuffle = False
+        # Resume: the unshuffled order is fixed, so skip the batches a previous run already folded into the stats.
+        if start_batch:
+            dataset = torch.utils.data.Subset(dataset, range(start_batch * batch_size, len(dataset)))
+            num_batches -= start_batch
     data_loader = _data_loader.TorchDataLoader(
         dataset,
         local_batch_size=batch_size,
@@ -86,9 +95,21 @@ def create_rlds_dataloader(
     return data_loader, num_batches
 
 
-def main(config_name: str, max_frames: int | None = None):
+def main(config_name: str, max_frames: int | None = None, checkpoint_every: int = 100):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
+    output_path = config.assets_dirs / data_config.repo_id
+
+    # Resumable (torch loader, no --max-frames only): the RunningStats objects and the number of batches consumed are
+    # pickled every `checkpoint_every` batches; a rerun continues from there. Deleted once the stats are written.
+    keys = ["state", "actions"]
+    ckpt_path = pathlib.Path(output_path) / "norm_stats_partial.pkl"
+    resumable = data_config.rlds_data_dir is None and max_frames is None
+    start_batch, stats = 0, {key: normalize.RunningStats() for key in keys}
+    if resumable and ckpt_path.exists():
+        with open(ckpt_path, "rb") as f:
+            start_batch, stats = pickle.load(f)
+        print(f"Resuming from {ckpt_path}: {start_batch} batches already done")
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(
@@ -96,21 +117,32 @@ def main(config_name: str, max_frames: int | None = None):
         )
     else:
         data_loader, num_batches = create_torch_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, config.model, config.num_workers, max_frames
+            data_config,
+            config.model.action_horizon,
+            config.batch_size,
+            config.model,
+            config.num_workers,
+            max_frames,
+            start_batch=start_batch,
         )
 
-    keys = ["state", "actions"]
-    stats = {key: normalize.RunningStats() for key in keys}
-
+    done = start_batch
     for batch in tqdm.tqdm(data_loader, total=num_batches, desc="Computing stats"):
         for key in keys:
             stats[key].update(np.asarray(batch[key]))
+        done += 1
+        if resumable and done % checkpoint_every == 0:
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ckpt_path.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump((done, stats), f)
+            tmp.replace(ckpt_path)
 
     norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
 
-    output_path = config.assets_dirs / data_config.repo_id
     print(f"Writing stats to: {output_path}")
     normalize.save(output_path, norm_stats)
+    ckpt_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

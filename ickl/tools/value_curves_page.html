@@ -1,0 +1,279 @@
+<title>Terminal vs Dense Values</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one column. Controls, then the value curves (references + holdouts), then three small panels of differences, then a table. */
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --fg: #1b2230; --muted: #5d6778; --rule: #dde1e8; --soft: #eef1f5;
+  --avg: #1b2230; --fast: #2e9e6a; --slow: #d0475a; --accent: #2f6fd6;
+  --h0: #2f6fd6; --h1: #d9822b; --h2: #8a5cd0; --h3: #1f9bb0; --h4: #c2559a; --h5: #7a8a1e; --h6: #b5651d; --h7: #4b5fa8;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #12161d; --panel: #1a2029; --fg: #e4e8ef; --muted: #98a2b3; --rule: #2c3441; --soft: #222a35;
+  --avg: #e4e8ef; --fast: #4cc48d; --slow: #f07080; --accent: #6ea2f5;
+  --h0: #6ea2f5; --h1: #f0a35a; --h2: #b08ef0; --h3: #4fc3d6; --h4: #e687c0; --h5: #b5c54a; --h6: #e09a5a; --h7: #8d9ef0; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #12161d; --panel: #1a2029; --fg: #e4e8ef; --muted: #98a2b3; --rule: #2c3441; --soft: #222a35;
+  --avg: #e4e8ef; --fast: #4cc48d; --slow: #f07080; --accent: #6ea2f5;
+  --h0: #6ea2f5; --h1: #f0a35a; --h2: #b08ef0; --h3: #4fc3d6; --h4: #e687c0; --h5: #b5c54a; --h6: #e09a5a; --h7: #8d9ef0; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 1040px; margin: 0 auto; padding-block: 28px 48px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 20px; }
+h1 { font-size: 1.6rem; font-weight: 600; margin: 0; text-wrap: balance; }
+h2 { font-size: 1.02rem; font-weight: 600; margin: 0; }
+p { margin: 0; max-width: 72ch; }
+.lede { color: var(--muted); }
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 16px; display: grid; gap: 12px; min-width: 0; }
+.ctl { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: end; }
+.ctl label { display: grid; gap: 4px; font-size: .8rem; color: var(--muted); letter-spacing: .02em; }
+select, input[type=range] { font: inherit; font-size: .9rem; color: var(--fg); }
+select { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); max-width: min(560px, 86vw); }
+input[type=range] { accent-color: var(--accent); width: 180px; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+.seg button { font: inherit; font-size: .86rem; padding: 5px 12px; border: 0; background: var(--bg); color: var(--fg); cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--panel); }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.stats { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: .84rem; color: var(--muted); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: .84rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 20px; height: 0; border-top: 2.5px solid; display: inline-block; }
+.chart { width: 100%; overflow-x: auto; }
+svg { display: block; width: 100%; height: auto; min-width: 300px; }
+svg text { font-family: var(--mono); font-size: 11px; fill: var(--muted); }
+.trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.trio > div { min-width: 0; display: grid; gap: 4px; }
+.trio h3 { margin: 0; font-size: .88rem; font-weight: 600; font-family: var(--mono); }
+.tbl { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .85rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { font-weight: 500; color: var(--muted); font-size: .78rem; letter-spacing: .03em; }
+tbody tr { cursor: pointer; }
+tbody tr:hover, tbody tr.on { background: var(--soft); }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: 0; }
+.pos { color: var(--fast); } .neg { color: var(--slow); }
+.note { font-size: .82rem; color: var(--muted); }
+code { font-family: var(--mono); font-size: .86rem; }
+@media (max-width: 760px) { .trio { grid-template-columns: 1fr; } }
+</style>
+
+<div class="wrap">
+  <header style="display:grid;gap:8px">
+    <h1>Terminal vs dense value targets</h1>
+    <p class="lede">Real Pi-Atlas-Full episodes. For one subtask, the held-out episodes (holdout_old + holdout_new) are compared against reference curves built from the train episodes of the same subtask: the average of all of them, the average of the n fastest, and the average of the n slowest. All curves are the value <em>targets</em> from the index, aligned on frames since the episode started.</p>
+  </header>
+
+  <section class="panel">
+    <div class="ctl">
+      <label for="grp">Subtask (lap position)<select id="grp"></select></label>
+      <label>Value target<span class="seg" role="group" aria-label="Value target">
+        <button type="button" id="b-term" aria-pressed="true">terminal</button><button type="button" id="b-dense" aria-pressed="false">dense</button></span></label>
+      <label for="nfast">n fastest / slowest: <b id="nval" style="color:var(--fg)"></b><input type="range" id="nfast" min="1" max="50" value="10"></label>
+    </div>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <section class="panel">
+    <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:baseline">
+      <h2>Value curves</h2>
+      <div class="legend">
+        <span><i class="sw" style="border-color:var(--avg)"></i>v_avg (all train)</span>
+        <span><i class="sw" style="border-color:var(--fast)"></i>v_fast</span>
+        <span><i class="sw" style="border-color:var(--slow)"></i>v_slow</span>
+        <span><i class="sw" style="border-color:var(--h0);border-top-style:dotted"></i>holdout episodes</span>
+        <span id="lg-mean" hidden><i class="sw" style="border-color:var(--accent);border-top-width:4px"></i>mean over holdouts</span>
+      </div>
+    </div>
+    <div class="chart"><svg id="cv" viewBox="0 0 980 300" role="img" aria-label="Value curves"></svg></div>
+  </section>
+
+  <section class="panel">
+    <h2>Holdout minus reference</h2>
+    <div class="trio">
+      <div><h3>v − v_avg</h3><div class="chart"><svg id="d0" viewBox="0 0 330 210" role="img" aria-label="v minus v_avg"></svg></div></div>
+      <div><h3>v − v_fast</h3><div class="chart"><svg id="d1" viewBox="0 0 330 210" role="img" aria-label="v minus v_fast"></svg></div></div>
+      <div><h3>v − v_slow</h3><div class="chart"><svg id="d2" viewBox="0 0 330 210" role="img" aria-label="v minus v_slow"></svg></div></div>
+    </div>
+    <p class="note" id="dnote">The three panels share one y scale. Click a row below to highlight that episode.</p>
+    <h2>Integrated difference</h2>
+    <p class="note">Running sum over frames: Σ<sub>s≤t</sub> (v<sub>s</sub> − v<sub>ref,s</sub>), in value × frames. The end of each line is the total area between the holdout and the reference.</p>
+    <div class="trio">
+      <div><h3>∫ v − v_avg</h3><div class="chart"><svg id="i0" viewBox="0 0 330 210" role="img" aria-label="Integrated v minus v_avg"></svg></div></div>
+      <div><h3>∫ v − v_fast</h3><div class="chart"><svg id="i1" viewBox="0 0 330 210" role="img" aria-label="Integrated v minus v_fast"></svg></div></div>
+      <div><h3>∫ v − v_slow</h3><div class="chart"><svg id="i2" viewBox="0 0 330 210" role="img" aria-label="Integrated v minus v_slow"></svg></div></div>
+    </div>
+    <div class="tbl"><table>
+      <thead><tr><th>episode</th><th>subtask</th><th>split</th><th>T</th><th>T rank in train</th><th>mean v − v_avg</th><th>mean v − v_fast</th><th>mean v − v_slow</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel">
+    <h2>How the curves are built</h2>
+    <ul class="note" style="margin:0;padding-left:1.1rem;display:grid;gap:4px;max-width:72ch">
+      <li>Episodes are grouped by subtask prompt and lap position (N subtasks, index k), so every episode in a group has the same target formula. Only successful episodes are used; failed ones are −1 throughout.</li>
+      <li><code>terminal: v(t) = clip(−(T−1−t)/(T<sub>max</sub>−1), −1, 0)</code> &nbsp; <code>dense: v(t) = −((N−1−k) + (T−1−t)/(T−1))/N</code></li>
+      <li>A reference curve at frame t is the mean of its episodes' targets at t. An episode that has already ended contributes its final value (0 for terminal, −(N−1−k)/N for dense).</li>
+      <li>Differences are taken over each holdout episode's own frames, 0..T−1. Means in the table are over those frames.</li>
+    </ul>
+  </section>
+</div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById("data").textContent);
+const NS = "http://www.w3.org/2000/svg";
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function el(tag, a, p) { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); p && p.appendChild(e); return e; }
+function txt(p, x, y, s, anchor = "start") { const t = el("text", { x, y, "text-anchor": anchor }, p); t.textContent = s; return t; }
+
+// Groups: (subtask, N, k) with >= 10 train successes and >= 1 held-out success.
+const groups = new Map();
+for (const e of D.episodes) {
+  if (!e.ok || e.N == null) continue;
+  const key = `${e.sub}|${e.N}|${e.k}`;
+  if (!groups.has(key)) groups.set(key, { sub: e.sub, N: e.N, k: e.k, train: [], hold: [] });
+  (e.split === "train" ? groups.get(key).train : groups.get(key).hold).push(e);
+}
+const G = [...groups.values()].filter(g => g.train.length >= 10 && g.hold.length >= 1)
+  .sort((a, b) => b.hold.length - a.hold.length || b.train.length - a.train.length);
+G.forEach(g => g.train.sort((a, b) => a.T - b.T));
+const sel = document.getElementById("grp");
+{
+  const o = document.createElement("option"); o.value = "all";
+  o.textContent = `All subtasks  ·  ${G.length} groups, ${G.reduce((s, g) => s + g.hold.length, 0)} holdout`; sel.appendChild(o);
+}
+G.forEach((g, i) => { const o = document.createElement("option"); o.value = i;
+  o.textContent = `${D.subtasks[g.sub]}  ·  k=${g.k}/${g.N}  ·  ${g.train.length} train, ${g.hold.length} holdout`; sel.appendChild(o); });
+sel.value = "0";
+
+let target = "term", hi = null;
+const val = (e, t, kind) => {
+  const tt = Math.min(t, e.T - 1);
+  if (kind === "term") return Math.max(-1, Math.min(0, -(e.T - 1 - tt) / Math.max(e.tmax - 1, 1)));
+  return -((e.N - 1 - e.k) + (e.T - 1 - tt) / Math.max(e.T - 1, 1)) / e.N;
+};
+const refCurve = (eps, L, kind) => Array.from({ length: L }, (_, t) => eps.reduce((s, e) => s + val(e, t, kind), 0) / eps.length);
+const hcol = i => css(`--h${i % 8}`);
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+
+// Everything for one group at a given n: references and each holdout's differences.
+function calc(g, nReq, kind) {
+  const train = g.train, n = Math.max(1, Math.min(nReq, Math.floor(train.length / 3)));
+  const fast = train.slice(0, n), slow = train.slice(-n);
+  const hold = [...g.hold].sort((a, b) => a.T - b.T);
+  const L = Math.max(train[train.length - 1].T, ...hold.map(e => e.T));
+  const ref = [refCurve(train, L, kind), refCurve(fast, L, kind), refCurve(slow, L, kind)];
+  const items = hold.map(e => {
+    const v = Array.from({ length: e.T }, (_, t) => val(e, t, kind));
+    const d = ref.map(r => v.map((x, t) => x - r[t]));
+    const c = d.map(a => { let s = 0; return a.map(x => (s += x)); });
+    return { e, g, v, d, c, ref, rank: train.filter(x => x.T < e.T).length / train.length };
+  });
+  return { n, fast, slow, L, ref, items };
+}
+
+function niceStep(x) { const p = 10 ** Math.floor(Math.log10(x)); return [1, 2, 5, 10].map(s => s * p).find(s => s >= x); }
+function niceMax(m) { const s = niceStep(m / 2) * 2; return s >= m ? s : niceStep(m); }
+function axes(svg, W, H, m, xmax, ylo, yhi, yt) {
+  svg.innerHTML = "";
+  const X = t => m.l + (t / xmax) * (W - m.l - m.r), Y = v => m.t + (1 - (v - ylo) / (yhi - ylo)) * (H - m.t - m.b);
+  yt.forEach(v => { el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), stroke: css("--rule"), "stroke-width": Math.abs(v) < 1e-12 ? 1.5 : 1 }, svg); txt(svg, m.l - 6, Y(v) + 4, (v > 0 ? "+" : "") + (+v.toFixed(3)), "end"); });
+  const step = niceStep(xmax / 5);
+  for (let t = 0; t <= xmax; t += step) txt(svg, X(t), H - m.b + 15, String(t), "middle");
+  return { X, Y };
+}
+function line(svg, arr, X, Y, color, w, dash, op = 1) {
+  let d = ""; arr.forEach((v, t) => { d += (t ? "L" : "M") + X(t).toFixed(1) + "," + Y(v).toFixed(1); });
+  return el("path", { d, fill: "none", stroke: color, "stroke-width": w, "stroke-dasharray": dash || "none", opacity: op, "stroke-linejoin": "round" }, svg);
+}
+// Mean over the items still running at each frame.
+function meanCurve(arrs) {
+  const L = Math.max(...arrs.map(a => a.length));
+  return Array.from({ length: L }, (_, t) => { let s = 0, c = 0; for (const a of arrs) if (t < a.length) { s += a[t]; c++; } return s / c; });
+}
+const fmt = v => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(3);
+
+function draw() {
+  const all = sel.value === "all", kind = target, nReq = +document.getElementById("nfast").value;
+  const nIn = document.getElementById("nfast");
+  let items, statsHtml, valLo, valHi, refsToDraw, L;
+  if (all) {
+    nIn.max = 50;
+    const cs = G.map(g => calc(g, nReq, kind));
+    items = cs.flatMap(c => c.items).sort((a, b) => a.rank - b.rank);
+    L = Math.max(...cs.map(c => c.L));
+    valLo = -1; valHi = 0;
+    const capped = cs.filter(c => c.n < nReq).length;
+    statsHtml = `<span>${G.length} subtask groups · ${items.length} holdout episodes</span><span>each holdout vs its own group's references</span>` +
+      (capped ? `<span>n capped at a third of the group in ${capped} groups</span>` : "");
+    refsToDraw = hi != null ? items[hi].ref : null;
+  } else {
+    const g = G[+sel.value];
+    const nmax = Math.max(1, Math.floor(g.train.length / 3));
+    nIn.max = nmax; if (+nIn.value > nmax) nIn.value = nmax;
+    const c = calc(g, +nIn.value, kind);
+    items = c.items; L = c.L; refsToDraw = c.ref;
+    valLo = kind === "term" ? -1 : -(g.N - g.k) / g.N; valHi = kind === "term" ? 0 : -(g.N - 1 - g.k) / g.N;
+    const Ts = g.train.map(e => e.T);
+    statsHtml = `<span>train T: min ${Ts[0]} · median ${Ts[Ts.length >> 1]} · max ${Ts[Ts.length - 1]}</span><span>fast set T ≤ ${c.fast[c.fast.length - 1].T}</span><span>slow set T ≥ ${c.slow[0].T}</span><span>T<sub>max</sub> ${g.train[0].tmax}</span>`;
+  }
+  document.getElementById("nval").textContent = nIn.value;
+  document.getElementById("stats").innerHTML = statsHtml;
+  document.getElementById("lg-mean").hidden = !all;
+  document.getElementById("dnote").textContent = all
+    ? "All holdouts in grey, each against its own subtask's references; the thick line is their mean at each frame (over episodes still running). The three panels share one y scale. Click a row to highlight an episode."
+    : "The three panels share one y scale. Click a row below to highlight that episode.";
+  const col = i => all ? css("--muted") : hcol(i);
+  const op = i => hi == null ? (all ? 0.18 : 0.95) : hi === i ? 1 : (all ? 0.08 : 0.2);
+  const hcolor = i => all && hi === i ? css("--h1") : col(i);
+
+  // value curves
+  const yt = [0, .25, .5, .75, 1].map(f => valLo + f * (valHi - valLo));
+  const cv = document.getElementById("cv");
+  const A = axes(cv, 980, 300, { l: 56, r: 14, t: 10, b: 30 }, L, valLo, valHi, yt);
+  txt(cv, 980 - 14, 298, "frames since episode start", "end");
+  items.forEach((it, i) => line(cv, it.v, A.X, A.Y, hcolor(i), hi === i ? 2.6 : 1.3, "3 3", op(i)));
+  if (refsToDraw) { line(cv, refsToDraw[2], A.X, A.Y, css("--slow"), 2.6); line(cv, refsToDraw[1], A.X, A.Y, css("--fast"), 2.6); line(cv, refsToDraw[0], A.X, A.Y, css("--avg"), 2.6); }
+  else txt(cv, 66, 26, "click a row to show that episode's reference curves");
+
+  // differences and their running sums
+  const Lh = Math.max(...items.map(it => it.e.T));
+  for (const [pre, key] of [["d", "d"], ["i", "c"]]) {
+    let m = pre === "d" ? 0.01 : 1;
+    items.forEach(it => it[key].forEach(a => a.forEach(x => { m = Math.max(m, Math.abs(x)); })));
+    m = niceMax(m);
+    [0, 1, 2].forEach(j => {
+      const s = document.getElementById(pre + j);
+      const B = axes(s, 330, 210, { l: 50, r: 8, t: 8, b: 24 }, Lh, -m, m, [-m, -m / 2, 0, m / 2, m]);
+      items.forEach((it, i) => { if (hi !== i) line(s, it[key][j], B.X, B.Y, hcolor(i), 1.4, null, op(i)); });
+      if (pre === "i" && !all) items.forEach((it, i) => { const t = it[key][j].length - 1; el("circle", { cx: B.X(t), cy: B.Y(it[key][j][t]), r: 2.5, fill: hcolor(i), opacity: op(i) }, s); });
+      if (all) line(s, meanCurve(items.map(it => it[key][j])), B.X, B.Y, css("--accent"), 3);
+      if (hi != null) { const it = items[hi], a = it[key][j]; line(s, a, B.X, B.Y, hcolor(hi), 2.6); if (pre === "i") el("circle", { cx: B.X(a.length - 1), cy: B.Y(a[a.length - 1]), r: 3.5, fill: hcolor(hi) }, s); }
+    });
+  }
+
+  // table
+  const rows = document.getElementById("rows"); rows.innerHTML = "";
+  items.forEach((it, i) => {
+    const ms = it.d.map(mean);
+    const tr = document.createElement("tr"); if (hi === i) tr.className = "on";
+    tr.innerHTML = `<td><span class="dot" style="background:${hcolor(i)}"></span>${it.e.ep}</td><td style="text-align:left;max-width:22rem;overflow:hidden;text-overflow:ellipsis" title=""></td><td>${it.e.split.replace("holdout_", "")}</td><td>${it.e.T}</td>
+      <td>${Math.round(100 * it.rank)}th pct</td>` + ms.map(x => `<td class="${x > 1e-4 ? "pos" : x < -1e-4 ? "neg" : ""}">${fmt(x)}</td>`).join("");
+    const name = `${D.subtasks[it.g.sub]} (k=${it.g.k}/${it.g.N})`;
+    tr.children[1].textContent = name; tr.children[1].title = name;
+    tr.addEventListener("click", () => { hi = hi === i ? null : i; draw(); });
+    rows.appendChild(tr);
+  });
+}
+sel.addEventListener("change", () => { hi = null; draw(); });
+document.getElementById("nfast").addEventListener("input", () => { hi = null; draw(); });
+for (const [id, k] of [["b-term", "term"], ["b-dense", "dense"]]) document.getElementById(id).addEventListener("click", () => {
+  target = k; document.getElementById("b-term").setAttribute("aria-pressed", k === "term"); document.getElementById("b-dense").setAttribute("aria-pressed", k === "dense"); draw(); });
+draw();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+</script>

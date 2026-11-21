@@ -159,6 +159,10 @@ class Attention(nn.Module):
     """Attention module."""
 
     configs: Sequence[Config]
+    # Knowledge insulation (Driess et al. 2025, Eqs. 5-6): when both experts run, the queries of expert 1 (the action
+    # expert) read the keys/values of expert 0 (the VLM backbone) through stop_gradient, so the action loss does not
+    # reach the backbone. The backbone's own attention is unchanged.
+    ki_stop_gradient: bool = False
 
     @nn.compact
     def __call__(self, xs, positions, attn_mask, kv_cache):
@@ -214,7 +218,6 @@ class Attention(nn.Module):
             v = jnp.concatenate([cache_v, v], axis=1)
 
         q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
-        logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
 
         if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
             raise ValueError(
@@ -223,11 +226,23 @@ class Attention(nn.Module):
 
         # big_neg = jnp.finfo(logits.dtype).min
         big_neg = -2.3819763e38  # See gemma/modules.py
-        masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
 
-        probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
+        def attend(q, k, v, mask):
+            logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
+            masked_logits = jnp.where(mask[:, :, None, :, :], logits, big_neg)
+            probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
+            return jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
 
-        encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
+        if self.ki_stop_gradient and kv_cache is None and len(xs) == 2 and all(x is not None for x in xs):
+            n0 = xs[0].shape[1]  # backbone tokens first, then the action expert's
+            k_sg = jnp.concatenate([jax.lax.stop_gradient(k[:, :n0]), k[:, n0:]], axis=1)
+            v_sg = jnp.concatenate([jax.lax.stop_gradient(v[:, :n0]), v[:, n0:]], axis=1)
+            encoded = jnp.concatenate(
+                [attend(q[:, :n0], k, v, attn_mask[:, :, :n0]), attend(q[:, n0:], k_sg, v_sg, attn_mask[:, :, n0:])],
+                axis=1,
+            )
+        else:
+            encoded = attend(q, k, v, attn_mask)
         encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
 
         out = []
@@ -288,13 +303,14 @@ class Block(nn.Module):
 
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()
+    ki_stop_gradient: bool = False
 
     @nn.compact
     def __call__(self, xs, kv_cache, positions, attn_mask, adarms_cond, deterministic=True):  # noqa: FBT002
         xs = sharding.activation_sharding_constraint(xs)
         drop = nn.Dropout(self.dropout, self.dropout_bdims) if self.dropout else lambda x, _: x
 
-        attn = Attention(configs=self.configs, name="attn")
+        attn = Attention(configs=self.configs, ki_stop_gradient=self.ki_stop_gradient, name="attn")
 
         pre_attn = []
         gates = []
@@ -346,6 +362,8 @@ class Module(nn.Module):
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()  # Every float is dropped independently.
     adarms: bool = False
+    # Knowledge insulation: the action expert reads the backbone through stop_gradient (see Attention).
+    ki_stop_gradient: bool = False
 
     def setup(self):
         # all experts must have the same depth
@@ -378,6 +396,7 @@ class Module(nn.Module):
             configs=self.configs,
             dropout=self.dropout,
             dropout_bdims=self.dropout_bdims,
+            ki_stop_gradient=self.ki_stop_gradient,
         )
         self.final_norms = [RMSNorm(name=_name("final_norm", i)) for i in range(len(self.configs))]
 
