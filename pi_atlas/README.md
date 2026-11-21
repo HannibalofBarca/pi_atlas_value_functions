@@ -58,7 +58,7 @@ Store, `/scratch/as20424/projects/pi_atlas`:
 Weights (public): [Hannibal52Barca/Pi_atlas_RECAP](https://huggingface.co/Hannibal52Barca/Pi_atlas_RECAP) (the six Pi-Atlas-Full `pi05_recap_*` runs) and
 [Hannibal52Barca/Pi_atlas_KI](https://huggingface.co/Hannibal52Barca/Pi_atlas_KI) (`pi05_atlas_KI_vla_{ki,noki}`); uploaded by `pi_atlas/hf/upload_pi_atlas_models.sh`.
 
-Results pages: [Pi-Atlas Value Functions](https://claude.ai/artifact/7W4itRMH6YvBJTmAa1ePEz) (old set),
+Results pages (private): [Pi-Atlas Value Functions](https://claude.ai/artifact/7W4itRMH6YvBJTmAa1ePEz) (old set),
 [VKI value curves](https://claude.ai/artifact/NXib14H3rzZMjYESkaCfva) (Pi-Atlas-Full), and
 [Term-ST vs Bellman](https://claude.ai/artifact/L5oa2DjmJZeXqycXm6Yk3i). They were made before the rename and
 still show the old `pi05_vki_*` names.
