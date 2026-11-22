@@ -20,7 +20,7 @@ samples get a wrong subtask from the same trajectory, with target −1.
 
 All models: 10k steps, batch 64, seed 0, 2 GPUs (FSDP).
 
-Code: the `pi_atlas` openpi fork (`src/openpi/models/pi_value.py`, configs in `src/openpi/training/config.py`).
+Code: [HannibalofBarca/pi_atlas_value_functions](https://github.com/HannibalofBarca/pi_atlas_value_functions), an openpi fork (`src/openpi/models/pi_value.py`, configs in `src/openpi/training/config.py`).
 
 ## Models
 

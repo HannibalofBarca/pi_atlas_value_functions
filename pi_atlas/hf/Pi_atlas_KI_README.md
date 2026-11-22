@@ -35,7 +35,7 @@ The two models differ only in knowledge insulation (KI, Driess et al. 2025):
 Both: 10k steps, batch 64, seed 0, 2 GPUs (FSDP). Each folder is an openpi/Orbax checkpoint: `params/`, the norm-stats
 `assets/` and `_CHECKPOINT_METADATA`. The optimizer state is left out.
 
-Code: the `pi_atlas` openpi fork (`src/openpi/models/pi_atlas_KI_vla.py`, configs in `src/openpi/training/config.py`).
+Code: [HannibalofBarca/pi_atlas_value_functions](https://github.com/HannibalofBarca/pi_atlas_value_functions), an openpi fork (`src/openpi/models/pi_atlas_KI_vla.py`, configs in `src/openpi/training/config.py`).
 
 ## Value-head holdout results
 
