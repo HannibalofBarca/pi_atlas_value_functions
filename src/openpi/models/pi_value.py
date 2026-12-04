@@ -52,6 +52,21 @@ class PiValueConfig(pi0_config.Pi0Config):
     # current-head distribution at frame t + H), on samples with actions[:, 0, 2] = 1. The batch then holds 2B frames:
     # t (first B) and t + H (last B, data_loader.PairedNextDataset).
     agree_w: float = 0.0
+    # History: > 0 prepends this many past base-camera frames (t - hist_stride * (hist_frames..1), oldest first,
+    # Observation.history) to the prefix. Each goes through SigLIP under stop-gradient, is average-pooled
+    # hist_pool x hist_pool (256 -> 64 tokens at 2), and gets a learned per-slot embedding (value_hist_pos).
+    hist_frames: int = 0
+    hist_stride: int = 15
+    hist_pool: int = 2
+    # Completion-time classifier: > 0 replaces the value with a distribution over completion_bins + 1 bins of the
+    # time left in the subtask segment, bin k = [k, k + 1) * completion_stride frames, bin K = not within K strides
+    # (later, failure, or a wrong subtask); num_bins must be completion_bins + 1. P(complete by t + (k + 1) * stride)
+    # = cumsum(p)[k] is monotone by construction. With agree_w > 0 (n_value_heads 1): + agree_w * CE(p_t,
+    # sg(shift(p_{t + H}))) on pairs whose t + H frame (H = completion_stride) is in the same segment -- the
+    # temporal-consistency target of Maystre & Russo (NeurIPS 2022): T_t = 1 + T_{t+H}, so shift puts p_{t+H}(k) in
+    # bin k + 1 and folds its last two bins into K.
+    completion_bins: int = 0
+    completion_stride: int = 30
 
     @override
     def create(self, rng: at.KeyArrayLike) -> "PiValue":
@@ -60,9 +75,14 @@ class PiValueConfig(pi0_config.Pi0Config):
     @override
     def inputs_spec(self, *, batch_size: int = 1):
         obs, act = super().inputs_spec(batch_size=batch_size)
-        if self.target_dim:
-            with at.disable_typechecking():
+        with at.disable_typechecking():
+            if self.target_dim:
                 obs = dataclasses.replace(obs, target=jax.ShapeDtypeStruct([batch_size, self.target_dim + 1], jnp.float32))
+            if self.hist_frames:
+                h, w, c = next(iter(obs.images.values())).shape[1:]
+                obs = dataclasses.replace(
+                    obs, history=jax.ShapeDtypeStruct([batch_size, self.hist_frames, h, w, c], jnp.float32),
+                    history_mask=jax.ShapeDtypeStruct([batch_size, self.hist_frames], jnp.bool_))
         return obs, act
 
 
@@ -81,7 +101,14 @@ class PiValue(_model.BaseModel):
         self.value_token = nnx.Param(jax.random.normal(rngs.params(), (1, 1, pg.width)) * 0.02)
         self.value_head = nnx.Linear(pg.width, config.num_bins, rngs=rngs)
         self.n_value_heads, self.agree_w = config.n_value_heads, config.agree_w
-        assert self.n_value_heads in (1, 2) and (self.agree_w == 0 or self.n_value_heads == 2)
+        self.completion_bins = config.completion_bins
+        if self.completion_bins:
+            assert config.num_bins == self.completion_bins + 1 and self.n_value_heads == 1
+        else:
+            assert self.n_value_heads in (1, 2) and (self.agree_w == 0 or self.n_value_heads == 2)
+        self.hist_frames, self.hist_pool = config.hist_frames, config.hist_pool
+        if self.hist_frames:
+            self.value_hist_pos = nnx.Param(jax.random.normal(rngs.params(), (self.hist_frames, 1, pg.width)) * 0.02)
         if self.n_value_heads == 2:
             self.value_token_h = nnx.Param(jax.random.normal(rngs.params(), (1, 1, pg.width)) * 0.02)
             self.value_head_h = nnx.Linear(pg.width, config.num_bins, rngs=rngs)
@@ -96,6 +123,16 @@ class PiValue(_model.BaseModel):
 
     def _tokens(self, obs: _model.Observation):
         tokens, input_mask, ar_mask = [], [], []
+        if self.hist_frames:
+            b, n = obs.history.shape[:2]
+            ht, _ = self.PaliGemma.img(obs.history.reshape(b * n, *obs.history.shape[2:]), train=False)
+            ht = jax.lax.stop_gradient(ht)  # [b n, 256, w]
+            g, p = int(round(ht.shape[1] ** 0.5)), self.hist_pool
+            ht = einops.reduce(ht, "(b n) (gh ph gw pw) w -> b n (gh gw) w", "mean", b=b, gh=g // p, ph=p, gw=g // p, pw=p)
+            ht = ht + self.value_hist_pos.value[None].astype(ht.dtype)
+            tokens.append(ht.reshape(b, -1, ht.shape[-1]))
+            input_mask.append(einops.repeat(obs.history_mask, "b n -> b (n s)", s=ht.shape[2]))
+            ar_mask += [False] * (n * ht.shape[2])
         for name in obs.images:
             image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
             tokens.append(image_tokens)
@@ -151,7 +188,16 @@ class PiValue(_model.BaseModel):
         else:
             cur = observation
         logp = jax.nn.log_softmax(self.logits(cur), axis=-1)  # [b, h, n]
-        loss = -jnp.take_along_axis(logp[:, 0], self.target_bins(actions[:, 0, 0])[:, None], axis=-1)[:, 0]
+        if self.completion_bins:  # actions[:, 0, 0] = the completion-time bin (data_loader.VKIIndexDataset)
+            k = self.completion_bins
+            label = jnp.clip(jnp.round(actions[:, 0, 0]), 0, k).astype(jnp.int32)
+            loss = -jnp.take_along_axis(logp[:, 0], label[:, None], axis=-1)[:, 0]
+            if self.agree_w:
+                q = jax.lax.stop_gradient(jax.nn.softmax(self.logits(nxt)[:, 0], axis=-1))  # p at t + H
+                q = jnp.concatenate([jnp.zeros_like(q[:, :1]), q[:, : k - 1], q[:, k - 1 :].sum(-1, keepdims=True)], -1)
+                loss += self.agree_w * actions[:, 0, 2] * -jnp.sum(q * logp[:, 0], axis=-1)
+            return loss[:, None]
+        loss =-jnp.take_along_axis(logp[:, 0], self.target_bins(actions[:, 0, 0])[:, None], axis=-1)[:, 0]
         if self.n_value_heads == 2:
             loss += -jnp.take_along_axis(logp[:, 1], self.target_bins(actions[:, 0, 1])[:, None], axis=-1)[:, 0]
         if self.agree_w:
@@ -169,5 +215,8 @@ class PiValue(_model.BaseModel):
     def sample_actions(self, rng: at.KeyArrayLike, observation: _model.Observation, **kwargs) -> _model.Actions:
         """Expected value per head in actions[:, 0, :n_value_heads] (head 0, the current value, at [:, 0, 0])."""
         p = self.value_probs(observation)
-        v = jnp.sum(p * jnp.linspace(self.v_min, self.v_max, self.num_bins), axis=-1)  # [b, h]
+        if self.completion_bins:  # P(complete by t + (k + 1) * stride), k < K, in actions[:, 0, :K]
+            cdf = jnp.cumsum(p[:, 0, : self.completion_bins], axis=-1)
+            return jnp.zeros((p.shape[0], self.action_horizon, self.action_dim)).at[:, 0, : cdf.shape[1]].set(cdf)
+        v =jnp.sum(p * jnp.linspace(self.v_min, self.v_max, self.num_bins), axis=-1)  # [b, h]
         return jnp.zeros((v.shape[0], self.action_horizon, self.action_dim)).at[:, 0, : v.shape[1]].set(v)

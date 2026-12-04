@@ -44,7 +44,12 @@ def main():
     wrong = sys.argv[5:] == ["wrong"]
     out.mkdir(parents=True, exist_ok=True)
     cfg = _config.get_config(cfg_name)
-    cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, sample_index=index, wrong_label_p=1.0 if wrong else 0.0))
+    over = {"sample_index": index, "wrong_label_p": 1.0 if wrong else 0.0}
+    if getattr(cfg.data, "modality_dropout", None):
+        over["modality_dropout"] = None  # eval sees every input (target where given, all cameras)
+        if getattr(cfg.data, "modality_dropout_goto", None):
+            over["modality_dropout_goto"] = None  # no per-skill dropout either
+    cfg = dataclasses.replace(cfg, data=dataclasses.replace(cfg.data, **over))
     data_config = cfg.data.create(cfg.assets_dirs, cfg.model)
     z = np.load(index)
     bs = 64

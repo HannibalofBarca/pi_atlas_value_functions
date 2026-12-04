@@ -8,6 +8,8 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 import jax
 import jax.numpy as jnp
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+import json
+import pathlib
 import numpy as np
 import torch
 
@@ -81,7 +83,7 @@ class PairedNextDataset(Dataset):
         item = self._ds[i]
         j = int(self._vki.next_row[i])
         nxt = self._ds._transform(self._vki.get(j if j >= 0 else i, allow_wrong=False))  # noqa: SLF001
-        return {**item, "next": {k: nxt[k] for k in NEXT_OBS_KEYS}}
+        return {**item, "next": {k: nxt[k] for k in NEXT_OBS_KEYS + ("history", "history_mask") if k in nxt}}
 
     def __len__(self) -> int:
         return len(self._ds)
@@ -195,7 +197,12 @@ def create_torch_dataset(
         if data_config.vki:
             return VKIIndexDataset(dataset, data_config.sample_index, data_config.wrong_label_p,
                                    data_config.value_key or "value_terminal", value_h_key=data_config.value_h_key,
-                                   next_key=data_config.next_key, fast_ok_key=data_config.fast_ok_key)
+                                   next_key=data_config.next_key, fast_ok_key=data_config.fast_ok_key,
+                                   target_key=data_config.target_key, modality_dropout=data_config.modality_dropout,
+                                   modality_dropout_goto=data_config.modality_dropout_goto,
+                                   goto_skills=data_config.goto_skills,
+                                   history=data_config.history, completion=data_config.completion,
+                                   frame_cache=data_config.frame_cache)
         return SampleIndexDataset(dataset, data_config.sample_index, data_config.value_key, data_config.wrong_label_p)
 
     if data_config.prompt_from_task:
@@ -296,6 +303,17 @@ class SampleIndexDataset(Dataset):
         return len(self._index)
 
 
+# Luca's modality dropout (pi-atlas modality_dropout.py, mdrop_v1): mode -> (drop the target, cameras masked).
+MDROP_CAMERAS = ("zed_left", "left_gripper", "right_gripper")  # base_0_rgb, left_wrist_0_rgb, right_wrist_0_rgb
+MDROP_MODES = {
+    "full": (False, ()),
+    "no_target": (True, ()),
+    "no_base_cam": (False, ("zed_left",)),
+    "no_wrist_cams": (False, ("left_gripper", "right_gripper")),
+    "no_cams": (False, MDROP_CAMERAS),
+}
+
+
 class VKIIndexDataset(Dataset):
     """The rows of a VKI index (pi_atlas/tools/vki_index.py), each with its task, current subtask, RECAP value target and
     whether its FAST action chunk is fully valid. With probability wrong_label_p the subtask is swapped for another
@@ -304,8 +322,54 @@ class VKIIndexDataset(Dataset):
     torch seed (new each epoch) and the sample index; trajectories with a single subtask are never swapped."""
 
     def __init__(self, dataset: Dataset, path: str, wrong_label_p: float = 0.0, value_key: str = "value_terminal", *,
-                 value_h_key: str | None = None, next_key: str | None = None, fast_ok_key: str = "fast_ok"):
+                 value_h_key: str | None = None, next_key: str | None = None, fast_ok_key: str = "fast_ok",
+                 target_key: str | None = None, modality_dropout: tuple[tuple[str, float], ...] | None = None,
+                 modality_dropout_goto: tuple[tuple[str, float], ...] | None = None,
+                 goto_skills: tuple[str, ...] = ("go to", "move", "explore"),
+                 history: tuple[int, int] | None = None, completion: tuple[int, int] | None = None,
+                 frame_cache: str | None = None):
         z = np.load(path, allow_pickle=False)
+        # History (pi_value hist_frames): the base camera at frames t - stride * (n..1) of the same episode, oldest
+        # first, from the frame cache (uint8 224x224); frames before the episode start are black with mask False.
+        self._hist, self._hist_root, self._hist_open = history, frame_cache, {}
+        # Completion (pi_value completion_bins K, stride s): "value" = the bin of the frames left in the segment,
+        # min((seg_end - 1 - t) // s, K), on success; K ("not within K * s frames") on failure or a wrong subtask.
+        self._completion = completion
+        if history or completion:
+            self._ep, self._t = z["episode_index"].astype(np.int64), z["t"].astype(np.int64)
+        if completion:
+            k, s = completion
+            left = z["seg_end"].astype(np.int64) - 1 - self._t
+            assert (left >= 0).all()
+            self._bin = np.where(z["success"].astype(bool), np.minimum(left // s, k), k).astype(np.float32)
+        # Spatial target (spatial_index.py): (N, 3) base frame, NaN = not given; a negative's from <path>_target_alt.npy
+        # (N, traj_prompt width, 3), slot = the wrong subtask's position in traj_prompt_ids[traj_id].
+        self._target = z[target_key].astype(np.float32) if target_key else None
+        self._target_alt = np.load(path.removesuffix(".npz") + "_target_alt.npy", mmap_mode="r") if target_key else None
+        self._mdrop = None
+        if modality_dropout:
+            modes, w = zip(*modality_dropout)
+            assert set(modes) <= set(MDROP_MODES), modes
+            self._mdrop = (list(modes), np.asarray(w, np.float64) / np.sum(w))
+        # Go-to subtasks (the prompt's skill in goto_skills, meta/tasks.jsonl of the LeRobot dataset) may use their own
+        # table over the same modes; it is chosen by the prompt the sample shows (a negative: the wrong subtask's).
+        self._mdrop_goto, self._goto_sid = None, frozenset()
+        if modality_dropout_goto:
+            assert self._mdrop is not None, "modality_dropout_goto needs modality_dropout (the manipulation table)"
+            gw = dict(modality_dropout_goto)
+            assert set(gw) <= set(MDROP_MODES), gw
+            self._mdrop_goto = np.asarray([gw.get(m, 0.0) for m in self._mdrop[0]], np.float64)
+            assert abs(self._mdrop_goto.sum() - sum(gw.values())) < 1e-9, "goto table has modes the main table lacks"
+            self._mdrop_goto /= self._mdrop_goto.sum()
+            root = pathlib.Path(dataset.root)
+            skill = {}
+            for line in open(root / "meta" / "tasks.jsonl"):
+                rec = json.loads(line)
+                skill[rec["task"]] = rec.get("skill")
+            subtasks = [str(t) for t in z["subtasks"]]
+            missing = [t for t in subtasks if t not in skill]
+            assert not missing, f"subtasks without a skill in tasks.jsonl: {missing[:5]}"
+            self._goto_sid = frozenset(j for j, t in enumerate(subtasks) if skill[t] in goto_skills)
         self._dataset = dataset
         self._index = z["index"].astype(np.int64)
         self._task_id, self._sub_id = z["task_id"].astype(np.int64), z["subtask_id"].astype(np.int64)
@@ -325,6 +389,7 @@ class VKIIndexDataset(Dataset):
     def get(self, i: int, *, allow_wrong: bool) -> dict:
         """Sample i; allow_wrong=False never swaps the subtask (the clean t + H frame of a Bellman-agreement pair)."""
         sid, value, negative = int(self._sub_id[i]), self._value[i], False
+        target = self._target[i] if self._target is not None else None
         value_h = self._value_h[i] if self._value_h is not None else None
         if self._wrong_p > 0 and allow_wrong:
             rng = np.random.default_rng([torch.initial_seed() % 2**32, i])
@@ -332,7 +397,45 @@ class VKIIndexDataset(Dataset):
                 cand = [p for p in self._traj_prompts[self._traj_id[i]] if p >= 0 and p != sid]
                 if cand:
                     sid, value, value_h, negative = int(rng.choice(cand)), np.float32(-1.0), np.float32(-1.0), True
+                    if target is not None:
+                        slot = int(np.flatnonzero(self._traj_prompts[self._traj_id[i]] == sid)[0])
+                        target = np.asarray(self._target_alt[i, slot], np.float32)
         item = {**self._dataset[int(self._index[i])]}
+        if self._mdrop is not None:
+            # Luca's modality dropout (one mode per sample; never on the clean t + H sample of an agreement pair).
+            mode = "full"
+            if allow_wrong:
+                w = self._mdrop_goto if sid in self._goto_sid else self._mdrop[1]
+                mode = self._mdrop[0][np.random.default_rng([torch.initial_seed() % 2**32, i, 1]).choice(
+                    len(self._mdrop[0]), p=w)]
+            drop_target, off = MDROP_MODES[mode]
+            if drop_target and target is not None:
+                target = np.full(3, np.nan, np.float32)
+            for cam in off:
+                key = f"observation.images.{cam}"
+                item[key] = item[key] * 0
+            item["image_off"] = np.array([c in off for c in MDROP_CAMERAS], bool)
+        if self._hist is not None:
+            n, s = self._hist
+            ep, t = int(self._ep[i]), int(self._t[i])
+            frames = t - s * np.arange(n, 0, -1)
+            ok = frames >= 0
+            key = "observation.images.zed_left"
+            if (key, ep) not in self._hist_open:
+                if len(self._hist_open) > 64:
+                    self._hist_open.clear()
+                self._hist_open[(key, ep)] = np.load(f"{self._hist_root}/{key}/episode_{ep:06d}.npy", mmap_mode="r")
+            mm = self._hist_open[(key, ep)]
+            hist = np.zeros((n, *mm.shape[1:]), np.uint8)
+            if ok.any():
+                hist[ok] = mm[frames[ok]]
+            if self._mdrop is not None and item["image_off"][0]:  # base camera dropped: its history too
+                hist[:], ok[:] = 0, False
+            item["history"], item["history_mask"] = hist, ok
+        if self._completion is not None:
+            value = np.float32(self._completion[0]) if negative else self._bin[i]
+        if target is not None:
+            item["target"] = np.asarray(target, np.float32)
         item.update(task=self._tasks[self._task_id[i]], subtask=self._subtasks[sid], value=np.float32(value),
                     fast_ok=np.bool_(self._fast_ok[i]), negative=np.bool_(negative))
         if value_h is not None:

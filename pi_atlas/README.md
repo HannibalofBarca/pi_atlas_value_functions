@@ -65,8 +65,8 @@ Run everything from the repo root, on compute nodes only.
 ```bash
 # CPU dry run before any GPU job
 pi_atlas/slurm/submit.sh check-vla -c 8 --mem=64G -t 1:00:00 -- $PI_ATLAS_VENV/bin/python pi_atlas/tools/check_vki_vla.py
-# Training (2 GPUs, FSDP 2; resumes from the latest checkpoint)
-pi_atlas/slurm/submit.sh train-<name> --gres=gpu:2 --constraint="h100|h200" -c 16 --mem=160G -t 12:00:00 --requeue \
+# Training (1 H200; resumes from the latest checkpoint)
+pi_atlas/slurm/submit.sh train-<name> --gres=gpu:1 --constraint=h200 -c 16 --mem=160G -t 12:00:00 --requeue \
     -- bash pi_atlas/slurm/train.sh <config> <exp>
 # Value eval of one checkpoint
 pi_atlas/slurm/submit.sh eval-<name> --gres=gpu:1 -c 16 --mem=128G -t 8:00:00 \

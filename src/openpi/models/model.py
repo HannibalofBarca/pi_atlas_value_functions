@@ -108,6 +108,10 @@ class Observation(Generic[ArrayT]):
 
     # Spatial target for the value function (pi_value.py, target_dim > 0): [x, y, z, valid], robot base frame, m.
     target: at.Float[ArrayT, "*b t"] | None = None
+    # Past base-camera frames for the value function (pi_value.py, hist_frames > 0), oldest first, in [-1, 1], and
+    # whether each exists (False before the episode start or with the base camera dropped).
+    history: at.Float[ArrayT, "*b n h w c"] | None = None
+    history_mask: at.Bool[ArrayT, "*b n"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -121,6 +125,9 @@ class Observation(Generic[ArrayT]):
                 data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
             elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
                 data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+        history = data.get("history")
+        if history is not None and history.dtype == np.uint8:
+            history = history.astype(np.float32) / 255.0 * 2.0 - 1.0
         return cls(
             images=data["image"],
             image_masks=data["image_mask"],
@@ -130,6 +137,8 @@ class Observation(Generic[ArrayT]):
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
             target=data.get("target"),
+            history=history,
+            history_mask=data.get("history_mask"),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -210,6 +219,8 @@ def preprocess_observation(
         token_ar_mask=observation.token_ar_mask,
         token_loss_mask=observation.token_loss_mask,
         target=observation.target,
+        history=observation.history,
+        history_mask=observation.history_mask,
     )
 
 

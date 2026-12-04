@@ -126,6 +126,21 @@ class DataConfig:
     value_h_key: str | None = None
     next_key: str | None = None
     fast_ok_key: str = "fast_ok"
+    # Spatial-annotation value runs (pi_atlas/tools/spatial_index.py): the index column with the per-frame spatial
+    # target (item "target", (3,) base frame, NaN = not given; a negative takes its wrong subtask's target from
+    # <index>_target_alt.npy), and Luca's modality dropout as ((mode, weight), ...) over full / no_target /
+    # no_base_cam / no_wrist_cams / no_cams (item "image_off" per camera). None = off.
+    target_key: str | None = None
+    modality_dropout: tuple[tuple[str, float], ...] | None = None
+    # Optional second dropout table for go-to subtasks (the prompt's skill in goto_skills, from meta/tasks.jsonl);
+    # modality_dropout then applies to all other (manipulation) subtasks. None = one table for everything.
+    modality_dropout_goto: tuple[tuple[str, float], ...] | None = None
+    goto_skills: tuple[str, ...] = ("go to", "move", "explore")
+    # pi_value history / completion runs (set from the model config by LeRobotAtlasBaselineVKIDataConfig):
+    # history = (frames, stride): items carry the base camera's past frames t - stride * (frames..1) from frame_cache;
+    # completion = (bins, stride): the item's "value" becomes the completion-time bin (data_loader.VKIIndexDataset).
+    history: tuple[int, int] | None = None
+    completion: tuple[int, int] | None = None
     # If set, the action sequence keys are loaded over this many frames instead of the model's action_horizon (the
     # critic's action chunk, while the value model's own action slot stays horizon 1).
     action_sequence_len: int | None = None
@@ -561,6 +576,13 @@ class LeRobotAtlasBaselineVKIDataConfig(DataConfigFactory):
     fast_ok_key: str = "fast_ok"
     # pi_value critic: > 0 loads this many action frames (auxiliary.action_21) as the FAST-tokenized chunk input.
     critic_chunk: int = 0
+    # Value prompt (atlas_baseline_policy.TokenizeValuePrompt): "task_subtask" = "<task>. Subtask: <subtask>";
+    # "subtask" = the subtask alone, "+ {x y z}" when target_key gives a target.
+    prompt_format: str = "task_subtask"
+    target_key: str | None = None
+    modality_dropout: tuple[tuple[str, float], ...] | None = None
+    modality_dropout_goto: tuple[tuple[str, float], ...] | None = None
+    goto_skills: tuple[str, ...] = ("go to", "move", "explore")
     frame_cache: str | None = None
     n_episodes: int = 3201
     # LeRobot video timestamp tolerance; None = its 1e-4. Pi-Atlas-Full videos have zero pts drift (check_atlas_baseline.py,
@@ -579,16 +601,25 @@ class LeRobotAtlasBaselineVKIDataConfig(DataConfigFactory):
             post = [atlas_baseline_policy.ValueIntoLastActionColumn()]
         elif isinstance(model_config, pi_value.PiValueConfig):
             assert not model_config.target_dim, "spatial targets are not in the VKI index"
-            tok = [atlas_baseline_policy.TokenizeValuePrompt(model_config.max_token_len, critic=self.critic_chunk > 0)]
+            tok = [atlas_baseline_policy.TokenizeValuePrompt(model_config.max_token_len, critic=self.critic_chunk > 0,
+                                                             prompt_format=self.prompt_format)]
             post = []
         else:
             raise TypeError(f"unsupported model config {type(model_config).__name__}")
         value_only = isinstance(model_config, pi_value.PiValueConfig)
+        history = completion = None
+        if value_only and model_config.hist_frames:
+            assert self.frame_cache, "history frames are read from the frame cache"
+            history = (model_config.hist_frames, model_config.hist_stride)
+        if value_only and model_config.completion_bins:
+            completion = (model_config.completion_bins, model_config.completion_stride)
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=_transforms.Group(
                 inputs=[_transforms.RepackTransform(atlas_baseline_policy.repack_keys(
-                    ("value_h",) * bool(self.value_h_key) + ("agree",) * bool(self.next_key)))]
+                    ("value_h",) * bool(self.value_h_key) + ("agree",) * bool(self.next_key)
+                    + ("target",) * bool(self.target_key) + ("image_off",) * bool(self.modality_dropout)
+                    + ("history", "history_mask") * bool(history)))]
             ),
             data_transforms=_transforms.Group(inputs=[atlas_baseline_policy.VKIInputs()]),
             model_transforms=_transforms.Group(
@@ -605,6 +636,12 @@ class LeRobotAtlasBaselineVKIDataConfig(DataConfigFactory):
             value_h_key=self.value_h_key,
             next_key=self.next_key,
             fast_ok_key=self.fast_ok_key,
+            target_key=self.target_key,
+            modality_dropout=self.modality_dropout,
+            modality_dropout_goto=self.modality_dropout_goto,
+            goto_skills=self.goto_skills,
+            history=history,
+            completion=completion,
             episodes=tuple(range(self.n_episodes)),
             sample_index=self.sample_index,
             value_key=self.value_key,
@@ -1241,6 +1278,104 @@ _CONFIGS = [
              {"critic_chunk": 30, "fast_ok_key": "fast_ok_30"}),
         )
     ],
+    #
+    # Spatial-annotation value runs on adityx23/pi-atlas-full-640p-spatialanno @39362da (index pi_atlas/tools/
+    # spatial_index.py -> atlas_spatial/sa_*): per-subtask terminal targets on the dataset's merged prompts (102; a
+    # segment = a run of one prompt), prompt = the merged prompt alone. "_target" runs append the frame's spatial target
+    # "{x y z}" (robot base frame, one object per subtask; not given where the map has no position) and train with
+    # Luca's modality dropout mdrop_v1 (full .4 / no_target .1 / no_base_cam .15 / no_wrist_cams .15 / no_cams .2).
+    #   pi05_recap_sa_term_st(_target)              current value only (as pi05_recap_term_st).
+    #   pi05_recap_sa_term_st_h30_bellman(_target)  + value 30 frames ahead + Bellman agreement (as ..._h30_bellman).
+    #
+    *[
+        TrainConfig(
+            name=f"pi05_recap_sa_{name}{'_target' if spatial else ''}",
+            model=model,
+            data=LeRobotAtlasBaselineVKIDataConfig(
+                repo_id="adityx23/pi-atlas-full-640p-spatialanno",
+                assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_recap_sa"),
+                sample_index=os.environ.get(
+                    "PI_ATLAS_SA_INDEX", "/scratch/as20424/projects/pi_atlas/atlas_spatial/sa_train.npz"
+                ),
+                value_key="value_terminal_st",
+                prompt_format="subtask",
+                target_key="target_base" if spatial else None,
+                modality_dropout=(("full", 0.4), ("no_target", 0.1), ("no_base_cam", 0.15), ("no_wrist_cams", 0.15),
+                                  ("no_cams", 0.2)) if spatial else None,
+                n_episodes=3365,
+                frame_cache=os.environ.get(
+                    "PI_ATLAS_SA_FRAME_CACHE",
+                    "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/pi-atlas-full-640p-spatialanno",
+                )
+                or None,
+                **data_kw,
+            ),
+            weight_loader=weight_loaders.CheckpointWeightLoader(
+                "gs://openpi-assets/checkpoints/pi05_base/params", missing_regex=".*value.*"
+            ),
+            num_train_steps=10_000,
+            batch_size=64,
+            seed=0,
+            num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+            assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+            checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
+        )
+        for name, model, data_kw in (
+            ("term_st", pi_value.PiValueConfig(), {}),
+            ("term_st_h30_bellman", pi_value.PiValueConfig(n_value_heads=2, agree_w=1.0),
+             {"value_h_key": "value_terminal_st_h30", "next_key": "next_row_h30"}),
+            # + 8 s of base-camera history at 2 fps (16 frames, stride 15, 64 pooled tokens each, SigLIP stop-grad).
+            ("hist8_h30_bellman", pi_value.PiValueConfig(n_value_heads=2, agree_w=1.0, hist_frames=16, hist_stride=15),
+             {"value_h_key": "value_terminal_st_h30", "next_key": "next_row_h30"}),
+            # Completion-time classifier: 30 one-second bins + "not within 30 s", temporal-consistency agreement with
+            # the shifted prediction 1 s (30 frames) ahead.
+            ("pdone_td", pi_value.PiValueConfig(num_bins=31, completion_bins=30, completion_stride=30, agree_w=1.0),
+             {"next_key": "next_row_h30"}),
+            # pdone_td + the same 8 s base-camera history as hist8_h30_bellman (spatial: mdrop_v1, as pdone_td_target).
+            ("hist8_pdone_td", pi_value.PiValueConfig(num_bins=31, completion_bins=30, completion_stride=30, agree_w=1.0,
+                                                      hist_frames=16, hist_stride=15),
+             {"next_key": "next_row_h30"}),
+        )
+        for spatial in (False, True)
+    ],
+    # hist8_h30_bellman spatial with skill-specific modality dropout (user 2026-12-02): go-to subtasks (go to / move /
+    # explore) mostly without cameras, so the value leans on the target xyz (base frame, i.e. relative to the robot);
+    # manipulation mostly with full vision.
+    TrainConfig(
+        name="pi05_recap_sa_hist8_h30_bellman_target_mdskill",
+        model=pi_value.PiValueConfig(n_value_heads=2, agree_w=1.0, hist_frames=16, hist_stride=15),
+        data=LeRobotAtlasBaselineVKIDataConfig(
+            repo_id="adityx23/pi-atlas-full-640p-spatialanno",
+            assets=AssetsConfig(assets_dir="/scratch/as20424/projects/pi_atlas/assets/pi05_recap_sa"),
+            sample_index=os.environ.get(
+                "PI_ATLAS_SA_INDEX", "/scratch/as20424/projects/pi_atlas/atlas_spatial/sa_train.npz"
+            ),
+            value_key="value_terminal_st",
+            value_h_key="value_terminal_st_h30",
+            next_key="next_row_h30",
+            prompt_format="subtask",
+            target_key="target_base",
+            modality_dropout=(("full", 0.75), ("no_target", 0.05), ("no_base_cam", 0.05), ("no_wrist_cams", 0.05),
+                              ("no_cams", 0.10)),
+            modality_dropout_goto=(("full", 0.10), ("no_target", 0.05), ("no_base_cam", 0.05), ("no_wrist_cams", 0.05),
+                                   ("no_cams", 0.75)),
+            n_episodes=3365,
+            frame_cache=os.environ.get(
+                "PI_ATLAS_SA_FRAME_CACHE",
+                "/scratch/as20424/projects/pi_atlas/frame_cache/adityx23/pi-atlas-full-640p-spatialanno",
+            )
+            or None,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params", missing_regex=".*value.*"
+        ),
+        num_train_steps=10_000,
+        batch_size=64,
+        seed=0,
+        num_workers=int(os.environ.get("PI_ATLAS_NUM_WORKERS", "14")),
+        assets_base_dir="/scratch/as20424/projects/pi_atlas/assets",
+        checkpoint_base_dir="/scratch/as20424/projects/pi_atlas/checkpoints",
+    ),
     #
     # Fine-tuning DROID configs.
     #

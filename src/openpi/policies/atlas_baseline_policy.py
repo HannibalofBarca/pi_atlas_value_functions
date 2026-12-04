@@ -21,7 +21,7 @@ CAMERAS = {"base_0_rgb": "zed_left", "left_wrist_0_rgb": "left_gripper", "right_
 STATE_KEY, ACTION_KEY = "auxiliary.state_21", "auxiliary.action_21"
 SAMPLE_KEYS = ("task", "subtask", "value", "fast_ok", "negative")
 # Optional per-sample keys (data_loader.VKIIndexDataset with value_h_key / next_key); repacked only when present.
-OPTIONAL_SAMPLE_KEYS = ("value_h", "agree")
+OPTIONAL_SAMPLE_KEYS = ("value_h", "agree", "target", "history", "history_mask")
 
 
 def repack_keys(extra: tuple[str, ...] = ()) -> dict[str, str]:
@@ -48,6 +48,11 @@ class VKIInputs(transforms.DataTransformFn):
             "image": {k: _parse_image(data[f"observation/{cam}"]) for k, cam in CAMERAS.items()},
             "image_mask": {k: np.True_ for k in CAMERAS},
         }
+        if "image_off" in data:
+            # Modality dropout (data_loader.MDROP_MODES): a masked camera is black and not attended (image_mask False).
+            # image_off is in the order of CAMERAS.
+            off = np.asarray(data["image_off"], bool)
+            out["image_mask"] = {k: np.bool_(not off[j]) for j, k in enumerate(CAMERAS)}
         if "actions" in data:
             out["actions"] = np.asarray(data["actions"], dtype=np.float32)
         for k in SAMPLE_KEYS + OPTIONAL_SAMPLE_KEYS:
@@ -161,8 +166,12 @@ class TokenizeValuePrompt(transforms.DataTransformFn):
     # prompt's "Action: "; samples whose chunk is not fully valid (fast_ok False) get loss weight 0.
     critic: bool = False
     fast_tokenizer_path: str = "physical-intelligence/fast"
+    # "task_subtask": "<task>. Subtask: <subtask>"; "subtask": "<subtask>", plus " {x y z}" (Luca's target_prompt: base
+    # frame, m, 2 dp) when the sample has a finite "target".
+    prompt_format: str = "task_subtask"
 
     def __post_init__(self):
+        assert self.prompt_format in ("task_subtask", "subtask"), self.prompt_format
         object.__setattr__(self, "_tok", _tokenizer.PaligemmaTokenizer(self.max_len))
         if self.critic:
             object.__setattr__(self, "_fast", _tokenizer.FASTTokenizer(self.max_len, self.fast_tokenizer_path))
@@ -172,7 +181,14 @@ class TokenizeValuePrompt(transforms.DataTransformFn):
         task, subtask = as_str(data.pop("task")), as_str(data.pop("subtask"))
         data.pop("negative", None)
         fast_ok = bool(np.asarray(data.pop("fast_ok", True)))
-        prompt = f"{task}. Subtask: {subtask}"
+        target = data.pop("target", None)
+        if self.prompt_format == "subtask":
+            prompt = subtask
+            if target is not None and np.isfinite(np.asarray(target)).all():
+                x, y, z = (round(float(v), 2) + 0.0 for v in np.asarray(target))  # + 0.0: no "-0.00"
+                prompt = f"{subtask} {{{x:.2f} {y:.2f} {z:.2f}}}"
+        else:
+            prompt = f"{task}. Subtask: {subtask}"
         if self.critic:
             tokens, mask, fits = self._critic_tokens(prompt, np.asarray(data["state"]), np.asarray(data["actions"]))
             fast_ok = fast_ok and fits
